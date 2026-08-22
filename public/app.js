@@ -1,14 +1,8 @@
 // ═══ CONFIG ═══
 const API = window.location.hostname === 'localhost' ? 'http://localhost:8888/api' : '/api';
 const POLL_MS = 15000;
-const WARN_MIN = 15;
-const BREAK_TYPES = [
-  { id: 'Coffee', label: 'Coffee', icon: 'local_cafe' },
-  { id: 'Prayer', label: 'Prayer', icon: 'mosque' },
-  { id: 'Lunch', label: 'Lunch', icon: 'restaurant' },
-  { id: 'Phone Call', label: 'Phone Call', icon: 'call' },
-  { id: 'Other', label: 'Other', icon: 'pause_circle' }
-];
+
+let BREAK_TYPES = [];
 
 // ═══ STATE ═══
 let session = JSON.parse(localStorage.getItem('bt_session') || 'null');
@@ -82,11 +76,68 @@ document.addEventListener('DOMContentLoaded', () => {
     fetchMembers();
   }
 
-  // Request notification permission if not granted
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission();
   }
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(err => console.error('SW init failed', err));
+  }
+
+  window.addEventListener('online', syncOfflineQueue);
+  window.addEventListener('offline', updateOfflineUI);
+  updateOfflineUI();
 });
+
+function updateOfflineUI() {
+  if (navigator.onLine) {
+    document.getElementById('offline-banner')?.classList.remove('active');
+  } else {
+    document.getElementById('offline-banner')?.classList.add('active');
+  }
+}
+
+async function syncOfflineQueue() {
+  updateOfflineUI();
+  let queue = JSON.parse(localStorage.getItem('bt_offline_queue') || '[]');
+  if (queue.length === 0) return;
+  
+  toast('Syncing offline actions...');
+  let remaining = [];
+  for (let action of queue) {
+    try {
+      if (action.type === 'start') {
+        await fetch(API + '/break/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.member}:${session.token}` },
+          body: JSON.stringify({ breakType: action.breakType, notes: action.notes })
+        });
+      } else if (action.type === 'end') {
+        await fetch(API + '/break/end', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.member}:${session.token}` },
+          body: JSON.stringify({ clientEndTime: action.timestamp })
+        });
+      }
+    } catch (e) {
+      remaining.push(action);
+    }
+  }
+  localStorage.setItem('bt_offline_queue', JSON.stringify(remaining));
+  if (remaining.length === 0) {
+    toast('All offline actions synced');
+    checkMe();
+    pollTeamStatus();
+  }
+}
+
+function queueOfflineAction(action) {
+  let queue = JSON.parse(localStorage.getItem('bt_offline_queue') || '[]');
+  queue.push(action);
+  localStorage.setItem('bt_offline_queue', JSON.stringify(queue));
+  toast('Saved offline. Will sync when reconnected.');
+}
+
 
 function initClock() {
   const update = () => {
@@ -210,15 +261,17 @@ async function loadApp() {
   hide('s-login');
   show('s-app');
   
-  // Always fetch members for the sidebar
   try {
-    const data = await api('/members');
-    members = data.members;
-    adminName = data.admin;
-    // Ensure admin is in the combined list
+    const [membersData, configData] = await Promise.all([
+       api('/members'),
+       api('/config').catch(() => ({ breakTypes: [{id: 'Coffee', label: 'Coffee', icon: 'local_cafe', limit: 15}] }))
+    ]);
+    members = membersData.members;
+    adminName = membersData.admin;
     if (!members.includes(adminName)) members.push(adminName);
+    BREAK_TYPES = configData.breakTypes || [];
   } catch (e) {
-    console.error('Failed to fetch members', e);
+    console.error('Failed to init data', e);
   }
   
   document.getElementById('user-avatar').textContent = initials(session.member);
@@ -328,7 +381,8 @@ function setUiActiveBreak(info) {
   document.getElementById('ui-start-break').classList.remove('active');
   show('ui-active-break');
   
-  const b = BREAK_TYPES.find(t => t.id === info.breakType) || BREAK_TYPES[4];
+  const b = BREAK_TYPES.find(t => t.id === info.breakType) || BREAK_TYPES[0] || {icon:'pause', label: info.breakType, limit: 15};
+  selectedBreakType = info.breakType;
   document.getElementById('active-break-type').innerHTML = `<span class="material-symbols-rounded" style="font-size:inherit; vertical-align:middle; margin-right:4px;">${b.icon}</span>${b.label}`;
   
   const d = new Date(info.startTs || Date.now());
@@ -347,7 +401,8 @@ function startTimer(startTs) {
     const s = diff % 60;
     document.getElementById('active-timer').textContent = `${pad(m)}:${pad(s)}`;
     
-    if (m >= WARN_MIN) {
+    const b = BREAK_TYPES.find(t => t.id === selectedBreakType) || BREAK_TYPES[0] || { limit: 15 };
+    if (m >= b.limit) {
       panel.classList.add('overdue');
     } else {
       panel.classList.remove('overdue');
@@ -367,9 +422,21 @@ async function startBreak(targetMember = null) {
   btn.innerHTML = '<span class="spinner"></span>Starting...';
   
   try {
+    const notesInput = document.getElementById('break-notes');
+    const notes = targetMember ? '' : (notesInput ? notesInput.value : '');
+    if (notesInput) notesInput.value = '';
+    
+    if (!navigator.onLine && !targetMember) {
+      queueOfflineAction({ type: 'start', breakType: type, notes, timestamp: Date.now() });
+      setUiActiveBreak({ breakType: type, startTs: Date.now() });
+      btn.disabled = false;
+      btn.textContent = origText;
+      return;
+    }
+
     const data = await api('/break/start', {
       method: 'POST',
-      body: JSON.stringify({ breakType: type, targetMember })
+      body: JSON.stringify({ breakType: type, targetMember, notes })
     });
     
     if (targetMember) {
@@ -395,6 +462,14 @@ async function endBreak(targetMember = null) {
   btn.innerHTML = '<span class="spinner"></span>Ending...';
   
   try {
+    if (!navigator.onLine && !targetMember) {
+      queueOfflineAction({ type: 'end', timestamp: Date.now() });
+      setUiStartBreak();
+      btn.disabled = false;
+      btn.textContent = origText;
+      return;
+    }
+    
     const data = await api('/break/end', {
       method: 'POST',
       body: JSON.stringify({ targetMember })
@@ -484,7 +559,8 @@ function renderTeamSidebar() {
     listOnBreak.innerHTML = `<div class="empty-state" style="padding:20px; font-size:0.9rem;">No one on break</div>`;
   } else {
     listOnBreak.innerHTML = onBreak.map(b => {
-      const isOverdue = b.elapsedMins >= WARN_MIN;
+      const bt = BREAK_TYPES.find(t => t.id === b.breakType) || { limit: 15 };
+      const isOverdue = b.elapsedMins >= bt.limit;
       return `
         <div class="member-row">
           <div class="member-info">
@@ -523,7 +599,8 @@ function renderTeamSidebar() {
 function checkNotifications() {
   let overdueCount = 0;
   activeBreaks.forEach(b => {
-    if (b.elapsedMins >= WARN_MIN) {
+    const bt = BREAK_TYPES.find(t => t.id === b.breakType) || { limit: 15 };
+    if (b.elapsedMins >= bt.limit) {
       overdueCount++;
       const id = `${b.member}-${b.startTs}`;
       if (!notifiedSet.has(id) && "Notification" in window && Notification.permission === "granted") {
@@ -553,6 +630,27 @@ async function loadSummary() {
   
   try {
     const data = await api(`/summary?period=${currentSummaryPeriod}`);
+    window.currentSummaryData = data.recent;
+    
+    const btnCsv = document.getElementById('btn-export-csv');
+    if (btnCsv) {
+      btnCsv.onclick = () => {
+        if (!window.currentSummaryData || window.currentSummaryData.length === 0) {
+          return toast('No data to export');
+        }
+        let csv = 'Date,Member,Break Type,Start,End,Duration (mins),Day\n';
+        window.currentSummaryData.forEach(r => {
+          csv += `"${r.date}","${r.member}","${r.breakType}","${r.startTime}","${r.endTime || ''}","${r.duration}","${r.day}"\n`;
+        });
+        const blob = new Blob([csv], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `break_summary_${currentSummaryPeriod}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+    }
     
     document.getElementById('sum-count').textContent = data.count;
     document.getElementById('sum-total').textContent = formatDuration(Object.values(data.memberStats).reduce((acc, s) => acc + s.total, 0));

@@ -6,7 +6,14 @@ const crypto     = require('crypto');
 const SHEET_ID    = () => process.env.GOOGLE_SHEET_ID;
 const LOG_RANGE   = 'Log!A:G';
 const ACTIVE_RANGE = 'Active!A:B';
-const LOG_HEADER  = ['Date','Member','Break Type','Start Time','End Time','Duration (mins)','Day of Week'];
+const LOG_HEADER  = ['Date','Member','Break Type','Start Time','End Time','Duration (mins)','Day of Week', 'Notes'];
+const SETTINGS_RANGE = 'Settings!A:C';
+
+let activeCache = { data: null, ts: 0 };
+let configCache = { data: null, ts: 0 };
+const CACHE_TTL = 10000;
+const AUTO_END_MS = 4 * 60 * 60 * 1000; // 4 hours
+
 
 const TZ = 'Africa/Casablanca';
 const toDateStr = d => d.toLocaleDateString('en-GB', { timeZone: TZ });
@@ -24,18 +31,25 @@ function getSheets() {
   return google.sheets({ version: 'v4', auth });
 }
 
-function makeToken(member) {
-  const day = new Date().toISOString().split('T')[0];
+function makeToken(member, date = new Date()) {
+  const day = date.toISOString().split('T')[0];
   return crypto.createHmac('sha256', process.env.TOKEN_SECRET || 'change-me')
     .update(`${member}:${day}`).digest('hex');
 }
 
 function verifyToken(member, token) {
   if (!member || !token) return false;
+  
   const a = Buffer.from(token);
   const b = Buffer.from(makeToken(member));
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  const c = Buffer.from(makeToken(member, yesterday));
+  if (a.length === c.length && crypto.timingSafeEqual(a, c)) return true;
+  
+  return false;
 }
 
 function getAuth(event) {
@@ -47,16 +61,45 @@ function getAuth(event) {
   return member;
 }
 
-async function readActive(sheets) {
+async function readActive(sheets, forceRefresh = false) {
+  if (!forceRefresh && activeCache.data && (Date.now() - activeCache.ts < CACHE_TTL)) {
+    return activeCache.data;
+  }
   try {
     const res = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID(), range: ACTIVE_RANGE });
     const rows = res.data.values || [];
     const active = {};
+    let autoEnded = false;
     for (const row of rows) {
       if (row[0] && row[1]) {
-        try { active[row[0]] = JSON.parse(row[1]); } catch(e) {}
+        try { 
+          const info = JSON.parse(row[1]); 
+          if (Date.now() - info.startTs > AUTO_END_MS) {
+            // Auto-end this break
+            const duration = Math.round((Date.now() - info.startTs) / 60000);
+            const now = new Date();
+            const notes = (info.notes ? info.notes + ' ' : '') + '[Auto-ended]';
+            await ensureLogHeader(sheets);
+            await sheets.spreadsheets.values.append({
+              spreadsheetId: SHEET_ID(), range: LOG_RANGE, valueInputOption: 'RAW',
+              requestBody: { values: [[
+                toDateStr(now), row[0], info.breakType, info.startTime,
+                toTimeStr(now), duration, toDayStr(now), notes
+              ]]}
+            });
+            await writeActiveForMember(sheets, row[0], null);
+            autoEnded = true;
+          } else {
+            active[row[0]] = info; 
+          }
+        } catch(e) {}
       }
     }
+    if (autoEnded) {
+      // Re-fetch to get clean state if we auto-ended anything
+      return await readActive(sheets, true);
+    }
+    activeCache = { data: active, ts: Date.now() };
     return active;
   } catch (err) {
     console.error('Error reading active breaks', err);
@@ -65,6 +108,7 @@ async function readActive(sheets) {
 }
 
 async function writeActiveForMember(sheets, memberName, data) {
+  activeCache.ts = 0; // invalidate
   let rows = [];
   try {
     const res = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID(), range: ACTIVE_RANGE });
@@ -103,17 +147,72 @@ async function writeActiveForMember(sheets, memberName, data) {
 
 async function ensureLogHeader(sheets) {
   try {
-    const res = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID(), range: 'Log!A1:G1' });
-    if (!res.data.values?.length) {
-      await sheets.spreadsheets.values.update({
-        spreadsheetId: SHEET_ID(), range: 'Log!A1:G1',
-        valueInputOption: 'RAW', requestBody: { values: [LOG_HEADER] }
-      });
+    // Check Log Header
+    try {
+      const res = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID(), range: 'Log!A1:H1' });
+      if (!res.data.values || !res.data.values.length || res.data.values[0].length < 8) {
+        await sheets.spreadsheets.values.update({
+          spreadsheetId: SHEET_ID(), range: 'Log!A1:H1',
+          valueInputOption: 'RAW', requestBody: { values: [LOG_HEADER] }
+        });
+      }
+    } catch(e) {
+      // Might not exist, but let's assume it does.
+    }
+    
+    // Check Settings Sheet
+    try {
+      await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID(), range: 'Settings!A1' });
+    } catch(e) {
+      if (e.message && e.message.includes('Unable to parse range')) {
+        // Create Settings Sheet
+        await sheets.spreadsheets.batchUpdate({
+          spreadsheetId: SHEET_ID(),
+          requestBody: {
+            requests: [{ addSheet: { properties: { title: 'Settings' } } }]
+          }
+        });
+        const defaultSettings = [
+          ['Break Type', 'Icon', 'Limit (mins)'],
+          ['Coffee', 'local_cafe', 15],
+          ['Prayer', 'mosque', 15],
+          ['Lunch', 'restaurant', 45],
+          ['Phone Call', 'call', 15],
+          ['Other', 'pause_circle', 15]
+        ];
+        await sheets.spreadsheets.values.update({
+          spreadsheetId: SHEET_ID(), range: 'Settings!A1:C6',
+          valueInputOption: 'RAW', requestBody: { values: defaultSettings }
+        });
+      }
     }
   } catch (err) {
-    console.error('Error ensuring log header', err);
+    console.error('Error ensuring log/settings', err);
   }
 }
+
+async function readConfig(sheets) {
+  if (configCache.data && (Date.now() - configCache.ts < CACHE_TTL)) {
+    return configCache.data;
+  }
+  await ensureLogHeader(sheets); // Ensures sheet exists
+  try {
+    const res = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID(), range: SETTINGS_RANGE });
+    const rows = (res.data.values || []).slice(1); // skip header
+    const types = rows.map(r => ({
+      id: r[0], label: r[0], icon: r[1] || 'pause_circle', limit: parseInt(r[2]) || 15
+    })).filter(t => t.id);
+    if (types.length === 0) throw new Error('Empty');
+    configCache = { data: types, ts: Date.now() };
+    return types;
+  } catch (err) {
+    return [
+      { id: 'Coffee', label: 'Coffee', icon: 'local_cafe', limit: 15 },
+      { id: 'Other', label: 'Other', icon: 'pause_circle', limit: 15 }
+    ];
+  }
+}
+
 
 const CORS = {
   'Content-Type': 'application/json',
@@ -167,6 +266,12 @@ exports.handler = async (event) => {
   }
 
   try {
+    
+    if (path === '/config' && method === 'GET') {
+      const types = await readConfig(sheets);
+      return json(200, { breakTypes: types });
+    }
+
     if (path === '/me' && method === 'GET') {
       const active = await readActive(sheets);
       return json(200, {
@@ -188,7 +293,9 @@ exports.handler = async (event) => {
         if (period === 'today') return r[0] === todayStr;
         const d = parseDateStr(r[0]);
         if (period === 'week') {
-          const w = new Date(now); w.setDate(w.getDate()-7);
+          const w = new Date(now);
+          w.setDate(w.getDate()-7);
+          w.setHours(0,0,0,0);
           return d >= w;
         }
         if (period === 'month') {
@@ -205,22 +312,38 @@ exports.handler = async (event) => {
     }
 
     if (path === '/me/stats' && method === 'GET') {
+      const period = qs.period || 'today';
       const res = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID(), range: LOG_RANGE });
       const rows = (res.data.values || []).slice(1).filter(r => r[0] && r[1] === authedMember);
       
-      const todayStr = toDateStr(new Date());
-      const todays = rows.filter(r => r[0] === todayStr);
+      const now = new Date();
+      const todayStr = toDateStr(now);
       
-      const totalMins = todays.reduce((s, r) => s + (parseInt(r[5]) || 0), 0);
-      const count = todays.length;
+      const filtered = rows.filter(r => {
+        if (period === 'today') return r[0] === todayStr;
+        const d = parseDateStr(r[0]);
+        if (period === 'week') {
+          const w = new Date(now);
+          w.setDate(w.getDate()-7);
+          w.setHours(0,0,0,0);
+          return d >= w;
+        }
+        if (period === 'month') {
+          return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+        }
+        return true;
+      });
+      
+      const totalMins = filtered.reduce((s, r) => s + (parseInt(r[5]) || 0), 0);
+      const count = filtered.length;
       const avgMins = count > 0 ? Math.round(totalMins / count) : 0;
       
       const typeBreakdown = {};
-      todays.forEach(r => {
+      filtered.forEach(r => {
         typeBreakdown[r[2]] = (typeBreakdown[r[2]] || 0) + 1;
       });
       
-      const last = todays[todays.length - 1];
+      const last = filtered[filtered.length - 1];
       return json(200, {
         count, totalMins, avgMins, typeBreakdown,
         lastBreak: last ? { type: last[2], time: last[4] } : null
@@ -238,7 +361,7 @@ exports.handler = async (event) => {
       if (active[forMember]) return json(400, { error: `${forMember} already has an active break` });
       
       const now = new Date();
-      const data = { breakType, startTime: toTimeStr(now), startTs: now.getTime() };
+      const data = { breakType, startTime: toTimeStr(now), startTs: now.getTime(), notes: body.notes || '' };
       await writeActiveForMember(sheets, forMember, data);
       
       return json(200, { startTime: toTimeStr(now), timestamp: now.getTime(), member: forMember, byAdmin: r.byAdmin });
@@ -254,14 +377,21 @@ exports.handler = async (event) => {
       if (!entry) return json(400, { error: `No active break found for ${forMember}` });
       
       const now = new Date();
-      const duration = Math.round((now.getTime() - entry.startTs) / 60000);
+      
+      let endTs = now.getTime();
+      if (body.clientEndTime && body.clientEndTime > entry.startTs && body.clientEndTime <= endTs) {
+         endTs = body.clientEndTime; // honor offline end time
+      }
+      const endDate = new Date(endTs);
+      
+      const duration = Math.round((endTs - entry.startTs) / 60000);
       
       await ensureLogHeader(sheets);
       await sheets.spreadsheets.values.append({
         spreadsheetId: SHEET_ID(), range: LOG_RANGE, valueInputOption: 'RAW',
         requestBody: { values: [[
-          toDateStr(now), forMember, entry.breakType, entry.startTime,
-          toTimeStr(now), duration, toDayStr(now)
+          toDateStr(endDate), forMember, entry.breakType, entry.startTime,
+          toTimeStr(endDate), duration, toDayStr(endDate), entry.notes || ''
         ]]}
       });
       
@@ -292,7 +422,12 @@ exports.handler = async (event) => {
       const filtered = rows.filter(r => {
         if (period === 'today') return r[0] === todayStr;
         const d = parseDateStr(r[0]);
-        if (period === 'week')  { const w = new Date(now); w.setDate(w.getDate()-7); return d >= w; }
+        if (period === 'week')  {
+          const w = new Date(now);
+          w.setDate(w.getDate()-7);
+          w.setHours(0,0,0,0);
+          return d >= w;
+        }
         if (period === 'month') return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
         return true;
       });

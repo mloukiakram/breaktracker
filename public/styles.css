@@ -799,3 +799,32 @@ button {
   .keypad { gap: 12px; }
   .key { width: 56px; height: 56px; font-size: 1.3rem; }
 }
+
+.offline-banner {
+  background: var(--amber);
+  color: #fff;
+  text-align: center;
+  padding: 8px;
+  font-size: 0.875rem;
+  font-weight: 500;
+  display: none;
+}
+.offline-banner.active {
+  display: block;
+}
+.notes-input {
+  width: 100%;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 16px;
+  font-family: inherit;
+  font-size: 0.95rem;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+.notes-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-glow);
+}

@@ -6,6 +6,7 @@
   <meta name="description" content="Team Break Tracker">
   <meta name="theme-color" content="#f8f9fa">
   <title>Break Tracker</title>
+  <link rel="manifest" href="/manifest.json">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
@@ -60,6 +61,7 @@
 
   <!-- Screen 2: App -->
   <div id="s-app" class="screen">
+    <div id="offline-banner" class="offline-banner">You are offline. Actions will be synced when you reconnect.</div>
     <header class="app-header">
       <div class="user-badge">
         <div id="user-avatar" class="avatar">U</div>
@@ -107,6 +109,7 @@
                 <div id="break-types" class="break-type-grid">
                   <!-- JS populated -->
                 </div>
+                <input type="text" id="break-notes" placeholder="Optional note (e.g., Doctor appt)" class="notes-input" />
                 <button id="btn-start-break" class="btn-primary" style="width:100%" disabled>Start Break</button>
               </div>
 
@@ -191,7 +194,10 @@
           </div>
 
           <div class="team-breakdown">
-            <h2 class="section-title">Team Breakdown</h2>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
+              <h2 class="section-title" style="margin-bottom:0;">Team Breakdown</h2>
+              <button id="btn-export-csv" class="btn-secondary" style="padding:6px 12px; font-size:0.8rem;">Export CSV</button>
+            </div>
             <div id="summary-bars">
               <!-- JS populated -->
             </div>
