@@ -448,6 +448,8 @@ async function startBreak(targetMember = null) {
       toast('Break started');
       pollTeamStatus();
     }
+    btn.disabled = false;
+    btn.textContent = origText;
   } catch (err) {
     toast(err.message || 'Failed to start break');
     btn.disabled = false;
@@ -485,6 +487,8 @@ async function endBreak(targetMember = null) {
       loadPersonalStats();
       pollTeamStatus();
     }
+    btn.disabled = false;
+    btn.textContent = origText;
   } catch (err) {
     toast(err.message || 'Failed to end break');
     btn.disabled = false;
